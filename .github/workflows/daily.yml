@@ -8,6 +8,10 @@ on:
   # Allows manual triggering via the 'Run workflow' button (for testing)
   workflow_dispatch:
 
+concurrency:
+  group: linkedin-job-sniper-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   run-agent:
     runs-on: ubuntu-latest
@@ -30,6 +34,14 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          
+      - name: Restore job history
+        uses: actions/cache/restore@v4
+        with:
+          path: data/reported_jobs.json
+          key: job-history-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            job-history-${{ github.ref_name }}-
 
       # 4. Run the main script
       - name: Run Job Agent
@@ -47,3 +59,10 @@ jobs:
           GCP_CREDENTIALS_JSON: ${{ secrets.GCP_CREDENTIALS_JSON }}
           RESUME_FILE_ID: ${{ secrets.RESUME_FILE_ID }}
         run: python main.py
+      #5. Saving the Job History
+      - name: Save job history
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data/reported_jobs.json
+          key: job-history-${{ github.ref_name }}-${{ github.run_id }}

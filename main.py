@@ -18,6 +18,10 @@ from pypdf import PdfReader
 
 from langchain_core.output_parsers import PydanticOutputParser
 
+from pathlib import Path
+from html import escape
+from urllib.parse import urlparse, parse_qs
+
 load_dotenv()
 
 # ── Config ────────────────────────────────────────────────
@@ -51,6 +55,87 @@ if not LLM_MODEL:
     raise SystemExit("ERROR: LLM_MODEL is missing.")
 CRITERIA         = os.getenv("CRITERIA", "")
 GOOGLE_SHEET_ID  = os.getenv("GOOGLE_SHEET_ID") or None
+
+# Persistent job reporting history
+HISTORY_FILE = Path("data/reported_jobs.json")
+
+
+def normalize_job_url(url: str) -> str:
+    """Create a stable identifier for a LinkedIn job."""
+
+    if not url:
+        return ""
+
+    parsed = urlparse(str(url))
+
+    if "linkedin.com" not in parsed.netloc.lower():
+        return str(url).strip()
+
+    path = parsed.path.rstrip("/")
+
+    # Extract LinkedIn job ID when available
+    import re
+
+    match = re.search(
+        r"/(?:view|jobs/view)/(\d+)",
+        path
+    )
+
+    if match:
+        return f"linkedin:{match.group(1)}"
+
+    job_id = parse_qs(parsed.query).get(
+        "currentJobId", [None]
+    )[0]
+
+    if job_id:
+        return f"linkedin:{job_id}"
+
+    return f"{parsed.netloc.lower()}{path}"
+
+
+def load_reported_jobs() -> set:
+    """Load previously emailed job identifiers."""
+
+    if not HISTORY_FILE.exists():
+        return set()
+
+    try:
+        with HISTORY_FILE.open(
+            "r", encoding="utf-8"
+        ) as file:
+            data = json.load(file)
+
+        return set(data.get("reported_jobs", []))
+
+    except (OSError, ValueError, TypeError):
+        print("Warning: Could not load job history.")
+        return set()
+
+
+def save_reported_jobs(job_ids: set) -> None:
+    """Save previously emailed job identifiers."""
+
+    HISTORY_FILE.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    temporary = HISTORY_FILE.with_suffix(".tmp")
+
+    with temporary.open(
+        "w", encoding="utf-8"
+    ) as file:
+        json.dump(
+            {
+                "reported_jobs": sorted(job_ids),
+                "updated_at": datetime.now().isoformat()
+            },
+            file,
+            indent=2
+        )
+
+    temporary.replace(HISTORY_FILE)
 
 # ── Resume: Google Drive fallback ─────────────────────────
 def load_resume_from_google_drive() -> str:
@@ -381,14 +466,15 @@ def export_to_sheets(jobs: List[dict]):
 
 
 # ── Email ─────────────────────────────────────────────────
-def send_email(top_jobs: List[dict]):
-    if not top_jobs:
-        print("No jobs met the score threshold. No email sent.")
-        return
+def send_email(top_jobs: List[dict],unscored_jobs: List[dict]) -> bool:
+
+    if not top_jobs and not unscored_jobs:
+        print("No new jobs to report.")
+        return False
     sender   = os.getenv("EMAIL_SENDER")
     password = os.getenv("EMAIL_PASSWORD")
     receiver = os.getenv("EMAIL_RECEIVER")
-    subject  = f"Job Sniper: {len(top_jobs)} Matches for {datetime.now().strftime('%d %b %Y')}"
+    subject = (f"Job Sniper: {len(top_jobs)} Matches, "f"{len(unscored_jobs)} Unscored Jobs - "f"{datetime.now().strftime('%d %b %Y')}")
 
     rows = ""
     for job in top_jobs:
@@ -415,6 +501,55 @@ def send_email(top_jobs: List[dict]):
                 <a href="{job['job_url']}" style="background:#0a66c2;color:white;padding:6px 12px;text-decoration:none;border-radius:4px;font-size:12px;">Apply</a>
             </td>
         </tr>{tailor_html}"""
+        unscored_rows = ""
+
+    for job in unscored_jobs:
+
+        title = escape(job["title"])
+        company = escape(job["company"])
+        reason = escape(job["reason"])
+        url = escape(job["job_url"], quote=True)
+
+        unscored_rows += f"""
+        <tr>
+            <td style="padding:10px;border-bottom:1px solid #ddd;">
+                {title}
+            </td>
+            <td style="padding:10px;border-bottom:1px solid #ddd;">
+                {company}
+            </td>
+            <td style="padding:10px;border-bottom:1px solid #ddd;">
+                {reason}
+            </td>
+            <td style="padding:10px;border-bottom:1px solid #ddd;">
+                <a href="{url}">View on LinkedIn</a>
+            </td>
+        </tr>
+        """
+
+    unscored_section = ""
+
+    if unscored_jobs:
+        unscored_section = f"""
+        <h2>Unscored LinkedIn Jobs ({len(unscored_jobs)})</h2>
+
+        <p>
+            These jobs were discovered on LinkedIn but could not
+            be evaluated because their descriptions were unavailable
+            or AI evaluation failed.
+        </p>
+
+        <table style="border-collapse:collapse;width:100%;">
+            <tr style="background:#f8f9fa;">
+                <th>Job Title</th>
+                <th>Company</th>
+                <th>Reason</th>
+                <th>LinkedIn</th>
+            </tr>
+
+            {unscored_rows}
+        </table>
+        """
 
     sheets_note = ""
     if GOOGLE_SHEET_ID:
@@ -447,8 +582,10 @@ def send_email(top_jobs: List[dict]):
             server.login(sender, password)
             server.send_message(msg)
         print(f"Email sent to {receiver}")
+        return True
     except Exception as e:
-        print(f"Email failed: {e}")
+        print(f"Email failed: {type(e).__name__}")
+        return False
 
 def list_available_gemini_models():
     import requests
@@ -509,10 +646,27 @@ def main():
     print(f"\nTotal unique jobs to evaluate: {len(df)}")
 
     scored_jobs = []
+    unscored_jobs = []
+
+    reported_jobs = load_reported_jobs()
+    current_run_ids = set()
+
+for _, row in df.iterrows():
     for _, row in df.iterrows():
         title       = row.get('title', 'Unknown')
         description = row.get('description', '')
         job_url     = row.get('job_url', '')
+        job_id = normalize_job_url(job_url)
+
+        if not job_id:
+            print(f"Skipping '{title}' — missing job URL")
+            continue
+        
+        if job_id in reported_jobs or job_id in current_run_ids:
+            print(f"Already reported: {title}")
+            continue
+        
+        current_run_ids.add(job_id)
 
         if not description or len(str(description)) < 50:
             description = fetch_missing_description(job_url) if job_url else ""
@@ -527,11 +681,27 @@ def main():
         result = evaluate_job(title, description)
 
         if result["status"] != "SUCCESS":
-            print(
-                f"Skipping evaluation for '{title}': "
-                f"{result['status']}"
+
+        unscored_jobs.append({
+            "title": str(title),
+            "company": str(
+                row.get("company", "Unknown")
+            ),
+            "job_url": str(job_url),
+            "job_id": job_id,
+            "status": result["status"],
+            "reason": result.get(
+                "reason", "AI evaluation unavailable"
             )
-            continue
+        })
+
+        print(
+            f"Preserving unscored job: '{title}' "
+            f"({result['status']})"
+        )
+
+        continue
+
         
         print(
             f"  [{result['score']:3d}] {title} "
@@ -544,12 +714,14 @@ def main():
                 "title": title,
                 "company": row.get("company", "Unknown"),
                 "job_url": job_url,
+                "job_id": job_id,
                 "score": result["score"],
                 "reason": result["reason"],
                 "yoe": result["yoe"],
                 "tailored_bullets": "",
                 "description": description,
             })
+
 
     # 3. Sort, tailor, export & send
     scored_jobs.sort(key=lambda x: x['score'], reverse=True)
@@ -561,8 +733,32 @@ def main():
             job['tailored_bullets'] = tailor_resume_for_job(job['title'], job['description'])
 
     export_to_sheets(top_15)
-    print(f"\n{len(top_15)} jobs above threshold. Sending email...")
-    send_email(top_15)
+    
+    print(
+        f"\n{len(top_15)} scored jobs and "
+        f"{len(unscored_jobs)} unscored jobs to report."
+    )
+    
+    email_sent = send_email(
+        top_15,
+        unscored_jobs
+    )
+    
+    if email_sent:
+    
+        newly_reported = {
+            job["job_id"]
+            for job in top_15 + unscored_jobs
+        }
+    
+        reported_jobs.update(newly_reported)
+    
+        save_reported_jobs(reported_jobs)
+    
+        print(
+            f"Saved {len(newly_reported)} jobs "
+            f"to reporting history."
+        )
 
 if __name__ == "__main__":
     main()
