@@ -1,4 +1,4 @@
-import os, smtplib, json, io, time, random
+import os, smtplib, json, io, time, random, re
 from typing import List
 from datetime import datetime
 from email.mime.text import MIMEText
@@ -122,11 +122,11 @@ the candidate does not meet that requirement.
 
 Return ONLY valid JSON using this exact structure:
 
-{
+{{
     "score": 75,
     "reason": "One sentence explaining the match.",
     "yoe": "Not Specified"
-}
+}}
 
 Rules:
 - Calculate the actual score between 0 and 100.
@@ -216,19 +216,103 @@ def get_jobs_data(location: str, search_term: str) -> pd.DataFrame:
     return pd.DataFrame()
 
 def fetch_missing_description(url: str) -> str:
+    """
+    Retrieve a description from a publicly accessible
+    LinkedIn job page.
+
+    Returns an empty string if unavailable or blocked.
+    """
+
+    if not url or "linkedin.com" not in url:
+        return ""
+
     try:
         time.sleep(random.uniform(2, 4))
-        headers  = {"User-Agent": UserAgent().random, "Accept-Language": "en-US,en;q=0.9"}
-        proxies  = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
-        response = requests.get(url, headers=headers, proxies=proxies, timeout=10)
-        if response.status_code == 200:
-            soup = BeautifulSoup(response.text, 'html.parser')
-            div  = (soup.find("div", {"class": "show-more-less-html__markup"}) or
-                    soup.find("div", {"class": "description__text"}))
-            return div.get_text(separator="\n").strip() if div else soup.get_text()[:5000]
-    except Exception as e:
-        print(f"  Manual fetch failed: {e}")
-    return ""
+
+        headers = {
+            "User-Agent": "Mozilla/5.0",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+
+        response = requests.get(
+            url,
+            headers=headers,
+            timeout=15,
+            allow_redirects=True,
+        )
+
+        print(
+            f"Description request HTTP status: "
+            f"{response.status_code}"
+        )
+
+        if response.status_code in (401, 403, 429):
+            print("LinkedIn access restricted. Skipping.")
+            return ""
+
+        if response.status_code != 200:
+            return ""
+
+        soup = BeautifulSoup(response.text, "html.parser")
+
+        # Option 1: LinkedIn HTML description elements
+        selectors = [
+            "div.show-more-less-html__markup",
+            "div.description__text",
+            "div.jobs-description__content",
+            "div.jobs-box__html-content",
+        ]
+
+        for selector in selectors:
+            element = soup.select_one(selector)
+
+            if element:
+                description = element.get_text(
+                    separator="\n",
+                    strip=True
+                )
+
+                if len(description) >= 50:
+                    return description
+
+        # Option 2: JSON-LD structured job data
+        for script in soup.find_all(
+            "script",
+            type="application/ld+json"
+        ):
+            try:
+                data = json.loads(script.string or "{}")
+            except (json.JSONDecodeError, TypeError):
+                continue
+
+            items = data if isinstance(data, list) else [data]
+
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+
+                if item.get("@type") == "JobPosting":
+                    raw_description = item.get(
+                        "description", ""
+                    )
+
+                    description = BeautifulSoup(
+                        raw_description,
+                        "html.parser"
+                    ).get_text(separator="\n", strip=True)
+
+                    if len(description) >= 50:
+                        return description
+
+        print("No usable description found in public page.")
+        return ""
+
+    except requests.RequestException as e:
+        print(
+            "Description request failed:",
+            type(e).__name__
+        )
+        return ""
 
 # ── Evaluation ────────────────────────────────────────────
 def evaluate_job(title: str, description: str) -> dict:
@@ -259,10 +343,8 @@ def evaluate_job(title: str, description: str) -> dict:
     except Exception as e:
         print(f"AI error for '{title}'")
         print(f"Exception type: {type(e).__name__}")
-        print(
-            f"HTTP status: "
-            f"{getattr(e, 'status_code', 'Unknown')}"
-        )
+        print(f"Error details: {str(e)}")
+        print(f"HTTP status: {getattr(e, 'status_code', 'Unknown')}")
 
         return {
             "score": None,
@@ -436,7 +518,10 @@ def main():
             description = fetch_missing_description(job_url) if job_url else ""
 
         if len(str(description)) < 50:
-            print(f"  Skipping '{title}' — no description")
+            print(
+                f"Skipping '{title}' — "
+                f"description unavailable after fallback"
+            )
             continue
 
         result = evaluate_job(title, description)
