@@ -20,21 +20,13 @@ load_dotenv()
 
 # ── Config ────────────────────────────────────────────────
 SEARCH_TERMS = [
-    "Junior Product Manager",
-    "Graduate Finance Analyst",
-    "Junior Business Analyst",
-    "Graduate Operations Analyst",
-    "Junior Data Analyst",
-    "Graduate Scheme Finance",
-    "Associate Product Manager",
-    "Strategy and Operations Analyst",
-    "GTM Associate",
-    "Operations Associate",
-    "Graduate Customer Success Manager",
-    "Business Development Associate",
-    "Graduate Consultant",
+    "Design Engineer",
+    "IP Design Engineer",
+    "Digital Design Engineer",
+    "RTL Design",
+    "RTL Design Engineer"
 ]
-LOCATIONS        = ["London, England"]
+LOCATIONS        = ["Bengaluru"]
 RESULT_LIMIT     = 8
 HOURS_OLD        = 24
 SCORE_THRESHOLD  = int(os.getenv("SCORE_THRESHOLD", "45"))
