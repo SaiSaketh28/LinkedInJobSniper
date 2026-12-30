@@ -44,7 +44,7 @@ BASE_URL = os.getenv(
     "API_BASE",
     "https://generativelanguage.googleapis.com/v1beta/openai/"
 )
-LLM_MODEL = os.getenv("LLM_MODEL", "gemini-2.5-flash")
+LLM_MODEL = os.getenv("LLM_MODEL", "gemini-3.5-flash-lite")
 if not API_KEY:
     raise SystemExit("ERROR: API_KEY is missing.")
 
@@ -477,6 +477,8 @@ def send_email(top_jobs: List[dict],unscored_jobs: List[dict]) -> bool:
     subject = (f"Job Sniper: {len(top_jobs)} Matches, "f"{len(unscored_jobs)} Unscored Jobs - "f"{datetime.now().strftime('%d %b %Y')}")
 
     rows = ""
+    unscored_rows = ""
+
     for job in top_jobs:
         score_color = "#27ae60" if job['score'] >= 75 else "#e67e22"
 
@@ -501,7 +503,7 @@ def send_email(top_jobs: List[dict],unscored_jobs: List[dict]) -> bool:
                 <a href="{job['job_url']}" style="background:#0a66c2;color:white;padding:6px 12px;text-decoration:none;border-radius:4px;font-size:12px;">Apply</a>
             </td>
         </tr>{tailor_html}"""
-        unscored_rows = ""
+        
 
     for job in unscored_jobs:
 
@@ -569,7 +571,8 @@ def send_email(top_jobs: List[dict],unscored_jobs: List[dict]) -> bool:
                 <th style="padding:10px;border-bottom:2px solid #ddd;text-align:left;">Link</th>
             </tr>{rows}
         </table>
-        <p style="margin-top:20px;font-size:11px;color:#aaa;">Powered by LinkedIn Job Sniper · LangChain · Groq</p>
+        {unscored_section}
+        <p style="margin-top:20px;font-size:11px;color:#aaa;">Powered by LinkedIn Job Sniper · LangChain · Gemini</p>
     </body></html>"""
 
     msg = MIMEMultipart()
@@ -634,15 +637,25 @@ def main():
         )
 
     df = pd.DataFrame()
+
     for location in LOCATIONS:
         for term in SEARCH_TERMS:
-            df = pd.concat([df, get_jobs_data(location, term)], ignore_index=True, sort=False)
+            jobs = get_jobs_data(location, term)
+
+            df = pd.concat(
+                [df, jobs],
+                ignore_index=True,
+                sort=False
+            )
 
     if df.empty:
         print("No jobs found. Check proxy/network.")
         return
 
-    df = df.drop_duplicates(subset=["job_url"]).reset_index(drop=True)
+    df = df.drop_duplicates(
+        subset=["job_url"]
+    ).reset_index(drop=True)
+
     print(f"\nTotal unique jobs to evaluate: {len(df)}")
 
     scored_jobs = []
@@ -651,58 +664,74 @@ def main():
     reported_jobs = load_reported_jobs()
     current_run_ids = set()
 
-for _, row in df.iterrows():
     for _, row in df.iterrows():
-        title       = row.get('title', 'Unknown')
-        description = row.get('description', '')
-        job_url     = row.get('job_url', '')
+
+        title = row.get("title", "Unknown")
+        description = row.get("description", "")
+        job_url = row.get("job_url", "")
+
         job_id = normalize_job_url(job_url)
 
         if not job_id:
-            print(f"Skipping '{title}' — missing job URL")
+            print(f"Skipping '{title}' - missing job URL")
             continue
-        
+
         if job_id in reported_jobs or job_id in current_run_ids:
             print(f"Already reported: {title}")
             continue
-        
+
         current_run_ids.add(job_id)
 
+        # Retrieve missing LinkedIn description
         if not description or len(str(description)) < 50:
-            description = fetch_missing_description(job_url) if job_url else ""
-
-        if len(str(description)) < 50:
-            print(
-                f"Skipping '{title}' — "
-                f"description unavailable after fallback"
+            description = (
+                fetch_missing_description(job_url)
+                if job_url else ""
             )
+
+        # Preserve jobs with missing descriptions
+        if len(str(description)) < 50:
+
+            unscored_jobs.append({
+                "title": str(title),
+                "company": str(
+                    row.get("company", "Unknown")
+                ),
+                "job_url": str(job_url),
+                "job_id": job_id,
+                "status": "DESCRIPTION_UNAVAILABLE",
+                "reason": "LinkedIn description unavailable"
+            })
+
+            print(f"Preserving unscored job: '{title}'")
             continue
 
+        # Evaluate using Gemini
         result = evaluate_job(title, description)
 
         if result["status"] != "SUCCESS":
 
-        unscored_jobs.append({
-            "title": str(title),
-            "company": str(
-                row.get("company", "Unknown")
-            ),
-            "job_url": str(job_url),
-            "job_id": job_id,
-            "status": result["status"],
-            "reason": result.get(
-                "reason", "AI evaluation unavailable"
+            unscored_jobs.append({
+                "title": str(title),
+                "company": str(
+                    row.get("company", "Unknown")
+                ),
+                "job_url": str(job_url),
+                "job_id": job_id,
+                "status": result["status"],
+                "reason": result.get(
+                    "reason",
+                    "AI evaluation unavailable"
+                )
+            })
+
+            print(
+                f"Preserving unscored job: '{title}' "
+                f"({result['status']})"
             )
-        })
 
-        print(
-            f"Preserving unscored job: '{title}' "
-            f"({result['status']})"
-        )
+            continue
 
-        continue
-
-        
         print(
             f"  [{result['score']:3d}] {title} "
             f"@ {row.get('company', '?')} | "
@@ -710,9 +739,12 @@ for _, row in df.iterrows():
         )
 
         if result["score"] >= SCORE_THRESHOLD:
+
             scored_jobs.append({
                 "title": title,
-                "company": row.get("company", "Unknown"),
+                "company": row.get(
+                    "company", "Unknown"
+                ),
                 "job_url": job_url,
                 "job_id": job_id,
                 "score": result["score"],
@@ -722,39 +754,55 @@ for _, row in df.iterrows():
                 "description": description,
             })
 
+    # Sort scored jobs
+    scored_jobs.sort(
+        key=lambda x: x["score"],
+        reverse=True
+    )
 
-    # 3. Sort, tailor, export & send
-    scored_jobs.sort(key=lambda x: x['score'], reverse=True)
     top_15 = scored_jobs[:15]
 
+    # Tailor high-scoring jobs
     for job in top_15:
-        if job['score'] >= TAILOR_THRESHOLD:
-            print(f"  ✨ Tailoring CV for: {job['title']} @ {job['company']}")
-            job['tailored_bullets'] = tailor_resume_for_job(job['title'], job['description'])
+
+        if job["score"] >= TAILOR_THRESHOLD:
+
+            print(
+                f"Tailoring CV for: "
+                f"{job['title']} @ {job['company']}"
+            )
+
+            job["tailored_bullets"] = (
+                tailor_resume_for_job(
+                    job["title"],
+                    job["description"]
+                )
+            )
 
     export_to_sheets(top_15)
-    
+
     print(
         f"\n{len(top_15)} scored jobs and "
         f"{len(unscored_jobs)} unscored jobs to report."
     )
-    
+
     email_sent = send_email(
         top_15,
         unscored_jobs
     )
-    
+
+    # Update history only after successful email
     if email_sent:
-    
+
         newly_reported = {
             job["job_id"]
             for job in top_15 + unscored_jobs
         }
-    
+
         reported_jobs.update(newly_reported)
-    
+
         save_reported_jobs(reported_jobs)
-    
+
         print(
             f"Saved {len(newly_reported)} jobs "
             f"to reporting history."
