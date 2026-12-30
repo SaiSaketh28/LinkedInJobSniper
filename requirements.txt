@@ -22,3 +22,4 @@ pypdf
 google-api-python-client
 google-auth
 pymupdf
+langchain-google-genai
