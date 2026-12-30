@@ -16,6 +16,8 @@ from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
 
+from langchain_core.output_parsers import PydanticOutputParser
+
 load_dotenv()
 
 # ── Config ────────────────────────────────────────────────
@@ -33,14 +35,20 @@ SCORE_THRESHOLD  = int(os.getenv("SCORE_THRESHOLD", "45"))
 TAILOR_THRESHOLD = 75
 PROXY_URL        = os.getenv("PROXY_URL") or None
 RESUME           = os.getenv("RESUME_TEXT") or None
-API_KEY          = os.getenv("API_KEY")
-BASE_URL         = os.getenv("API_BASE")
-_RAW_LLM_MODEL   = os.getenv("LLM_MODEL", "mistral")
-# Map friendly aliases to actual Groq model IDs where needed
-if _RAW_LLM_MODEL == "llama3-70b-8192":
-    LLM_MODEL = "llama-3.3-70b-versatile"
-else:
-    LLM_MODEL = _RAW_LLM_MODEL
+API_KEY = os.getenv("API_KEY")
+BASE_URL = os.getenv(
+    "API_BASE",
+    "https://generativelanguage.googleapis.com/v1beta/openai/"
+)
+LLM_MODEL = os.getenv("LLM_MODEL", "gemini-2.5-flash")
+if not API_KEY:
+    raise SystemExit("ERROR: API_KEY is missing.")
+
+if not BASE_URL:
+    raise SystemExit("ERROR: API_BASE is missing.")
+
+if not LLM_MODEL:
+    raise SystemExit("ERROR: LLM_MODEL is missing.")
 CRITERIA         = os.getenv("CRITERIA", "")
 GOOGLE_SHEET_ID  = os.getenv("GOOGLE_SHEET_ID") or None
 
@@ -81,25 +89,49 @@ if not API_KEY:
     raise SystemExit("ERROR: No API_KEY set in .env")
 
 # ── LLM setup ─────────────────────────────────────────────
-llm = ChatOpenAI(model=LLM_MODEL, api_key=API_KEY, base_url=BASE_URL, temperature=0)
+llm = ChatOpenAI(model=LLM_MODEL, api_key=API_KEY, base_url=BASE_URL, temperature=0, max_retries=2, timeout=60)
 
 class JobEvaluation(BaseModel):
     score:  int = Field(description="Relevance score 0-100 based on resume match.")
     reason: str = Field(description="One-sentence reason for the score.")
     yoe:    str = Field(description="Years of experience required, or 'Not Specified'.")
 
-structured_llm = llm.with_structured_output(JobEvaluation, method="json_mode")
+output_parser = PydanticOutputParser(
+    pydantic_object=JobEvaluation
+)
 
-system_template = """You are an expert career coach. Evaluate how well a job description matches a candidate's resume.
-Return a score (0-100), years of experience required, and a one-sentence reason.
-If YoE is not mentioned, return "Not Specified".
+structured_llm = llm | output_parser
+
+system_template = """You are an expert career coach.
+
+Evaluate how well a job description matches a candidate's resume.
 
 Scoring criteria:
-1. Skill Match (50%): Alignment of required skills with resume.
-2. Seniority Fit (30%): Is this an entry-level/graduate role suitable for the candidate?
-3. Domain Fit (20%): Does the industry/function match the candidate's background?
+1. Skill Match (50%): Alignment of required skills with the resume.
+2. Seniority Fit (30%): Suitability of the role for the candidate.
+3. Domain Fit (20%): Alignment with the candidate's background.
 
-Respond in JSON format with keys: score, reason, yoe.
+Penalize roles requiring 3 or more years of experience when
+the candidate does not meet that requirement.
+
+Return ONLY valid JSON using this exact structure:
+
+{
+    "score": 75,
+    "reason": "One sentence explaining the match.",
+    "yoe": "Not Specified"
+}
+
+Rules:
+- Calculate the actual score between 0 and 100.
+- The example score of 75 is illustrative, not a default.
+- The score must be an integer.
+- Extract years of experience from the job description.
+- If years of experience are not mentioned, use "Not Specified".
+- Do not include Markdown formatting.
+- Do not include explanations outside the JSON.
+- Do not invent candidate qualifications.
+
 """ + CRITERIA
 
 eval_prompt = ChatPromptTemplate.from_messages([
@@ -131,6 +163,24 @@ def tailor_resume_for_job(title: str, description: str) -> str:
     except Exception as e:
         print(f"  Tailoring failed for '{title}': {e}")
         return ""
+
+def test_ai_connection():
+    print("Testing Gemini API connection...")
+
+    try:
+        response = llm.invoke(
+            "Reply with exactly: CONNECTION_OK"
+        )
+
+        print("AI response:", response.content)
+        print("Gemini API connection successful.")
+        return True
+
+    except Exception as e:
+        print("Gemini API connection failed.")
+        print("Error type:", type(e).__name__)
+        print("HTTP status:", getattr(e, "status_code", "Unknown"))
+        return False
 
 # ── Scraping ──────────────────────────────────────────────
 def get_jobs_data(location: str, search_term: str) -> pd.DataFrame:
@@ -172,17 +222,43 @@ def fetch_missing_description(url: str) -> str:
 # ── Evaluation ────────────────────────────────────────────
 def evaluate_job(title: str, description: str) -> dict:
     if not description or len(str(description)) < 50:
-        return {"score": 0, "reason": "No description", "yoe": "N/A"}
+        return {
+            "score": 0,
+            "reason": "No description",
+            "yoe": "N/A",
+            "status": "NO_DESCRIPTION"
+        }
+
     try:
         result = evaluation_chain.invoke({
-            "resume":      RESUME[:2000],
-            "title":       title,
+            "resume": RESUME[:2000],
+            "title": title,
             "description": description[:1500]
         })
-        return {"score": result.score, "reason": result.reason, "yoe": result.yoe}
+
+        score = max(0, min(100, int(result.score)))
+
+        return {
+            "score": score,
+            "reason": result.reason,
+            "yoe": result.yoe,
+            "status": "SUCCESS"
+        }
+
     except Exception as e:
-        print(f"  AI error for '{title}': {e}")
-        return {"score": 0, "reason": "AI Error", "yoe": "N/A"}
+        print(f"AI error for '{title}'")
+        print(f"Exception type: {type(e).__name__}")
+        print(
+            f"HTTP status: "
+            f"{getattr(e, 'status_code', 'Unknown')}"
+        )
+
+        return {
+            "score": None,
+            "reason": "AI evaluation failed",
+            "yoe": "N/A",
+            "status": "AI_ERROR"
+        }
 
 # ── Google Sheets export ──────────────────────────────────
 def get_sheets_service():
@@ -283,6 +359,11 @@ def send_email(top_jobs: List[dict]):
 
 # ── Main ──────────────────────────────────────────────────
 def main():
+    if not test_ai_connection():
+        raise SystemExit(
+            "Stopping: Gemini API connection failed."
+        )
+
     df = pd.DataFrame()
     for location in LOCATIONS:
         for term in SEARCH_TERMS:
@@ -309,18 +390,30 @@ def main():
             continue
 
         result = evaluate_job(title, description)
-        print(f"  [{result['score']:3d}] {title} @ {row.get('company', '?')} | {result['reason'][:60]}")
 
-        if result['score'] >= SCORE_THRESHOLD:
+        if result["status"] != "SUCCESS":
+            print(
+                f"Skipping evaluation for '{title}': "
+                f"{result['status']}"
+            )
+            continue
+        
+        print(
+            f"  [{result['score']:3d}] {title} "
+            f"@ {row.get('company', '?')} | "
+            f"{result['reason'][:60]}"
+        )
+
+        if result["score"] >= SCORE_THRESHOLD:
             scored_jobs.append({
-                "title":            title,
-                "company":          row.get('company', 'Unknown'),
-                "job_url":          job_url,
-                "score":            result['score'],
-                "reason":           result['reason'],
-                "yoe":              result['yoe'],
+                "title": title,
+                "company": row.get("company", "Unknown"),
+                "job_url": job_url,
+                "score": result["score"],
+                "reason": result["reason"],
+                "yoe": result["yoe"],
                 "tailored_bullets": "",
-                "description":      description,
+                "description": description,
             })
 
     # 3. Sort, tailor, export & send
