@@ -189,7 +189,8 @@ def test_ai_connection():
     except Exception as e:
         print("Gemini API connection failed.")
         print("Error type:", type(e).__name__)
-        print("HTTP status:", getattr(e, "status_code", "Unknown"))
+        print("Configured model:", LLM_MODEL)
+        print("Error details:", str(e))
         return False
 
 # ── Scraping ──────────────────────────────────────────────
@@ -367,8 +368,47 @@ def send_email(top_jobs: List[dict]):
     except Exception as e:
         print(f"Email failed: {e}")
 
+def list_available_gemini_models():
+    import requests
+
+    api_key = os.getenv("API_KEY")
+
+    if not api_key:
+        print("ERROR: Gemini API key is missing.")
+        return
+
+    url = "https://generativelanguage.googleapis.com/v1beta/models"
+
+    try:
+        response = requests.get(
+            url,
+            headers={"x-goog-api-key": api_key},
+            timeout=30
+        )
+
+        print("Model listing HTTP status:", response.status_code)
+
+        response.raise_for_status()
+
+        models = response.json().get("models", [])
+
+        print("Available Gemini generation models:")
+
+        for model in models:
+            methods = model.get(
+                "supportedGenerationMethods", []
+            )
+
+            if "generateContent" in methods:
+                print(model["name"])
+
+    except requests.RequestException as e:
+        print("Model listing failed:", type(e).__name__)
+
 # ── Main ──────────────────────────────────────────────────
 def main():
+    list_available_gemini_models()
+
     if not test_ai_connection():
         raise SystemExit(
             "Stopping: Gemini API connection failed."
