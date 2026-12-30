@@ -11,7 +11,7 @@ import pandas as pd
 from dotenv import load_dotenv
 from jobspy import scrape_jobs
 
-from langchain_openai import ChatOpenAI
+from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
@@ -89,7 +89,13 @@ if not API_KEY:
     raise SystemExit("ERROR: No API_KEY set in .env")
 
 # ── LLM setup ─────────────────────────────────────────────
-llm = ChatOpenAI(model=LLM_MODEL, api_key=API_KEY, base_url=BASE_URL, temperature=0, max_retries=2, timeout=60)
+llm = ChatGoogleGenerativeAI(
+    model=LLM_MODEL,
+    google_api_key=API_KEY,
+    temperature=0,
+    max_retries=2,
+    timeout=60
+)
 
 class JobEvaluation(BaseModel):
     score:  int = Field(description="Relevance score 0-100 based on resume match.")
@@ -141,7 +147,11 @@ eval_prompt = ChatPromptTemplate.from_messages([
 evaluation_chain = eval_prompt | structured_llm
 
 # — Tailoring model —
-tailor_llm = ChatOpenAI(model=LLM_MODEL, api_key=API_KEY, base_url=BASE_URL, temperature=0.4)
+tailor_llm = ChatGoogleGenerativeAI(
+    model=LLM_MODEL,
+    google_api_key=API_KEY,
+    temperature=0.4
+)
 
 tailor_prompt = ChatPromptTemplate.from_messages([
     ("system", """You are an expert CV writer. Given a resume and a job description, rewrite 3-4 of the
