@@ -54,7 +54,7 @@ if not BASE_URL:
 
 if not LLM_MODEL:
     raise SystemExit("ERROR: LLM_MODEL is missing.")
-    
+
 GOOGLE_SHEET_ID  = os.getenv("GOOGLE_SHEET_ID") or None
 
 # Persistent job reporting history
@@ -943,11 +943,17 @@ def main():
             print(f"Skipping '{title}' - missing job URL")
             continue
 
-        if job_id in reported_jobs or job_id in current_run_ids:
-            print(f"Already reported: {title}")
+        # Skip duplicates only within the current execution
+        if job_id in current_run_ids:
+            print(f"Duplicate job in current run: {title}")
             continue
 
         current_run_ids.add(job_id)
+
+        # Previously reported jobs remain eligible
+        # for evaluation and daily email reporting
+        if job_id in reported_jobs:
+            print(f"Previously reported job included again: {title}")
 
         # STEP 8: Flexible LinkedIn job data processing
         # Collect all available fields returned by JobSpy
