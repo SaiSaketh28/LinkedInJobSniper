@@ -203,7 +203,35 @@ def tailor_cv_for_job(job: Dict[str, Any]) -> Optional[Path]:
         (p, _extract_pdf_text(p)) for p in cvs_paths
     ]
 
-    best = select_best_cv(cvs_with_text, title, description)
+    understanding = job.get("understanding") or {}
+
+    required_skills = understanding.get(
+        "required_skills", []
+    )
+
+    preferred_skills = understanding.get(
+        "preferred_skills", []
+    )
+
+    responsibilities = understanding.get(
+        "responsibilities", []
+    )
+
+    job_context = " ".join(
+        [
+            title,
+            description,
+            *required_skills,
+            *preferred_skills,
+            *responsibilities
+        ]
+    )
+
+    best = select_best_cv(
+        cvs_with_text,
+        title,
+        job_context
+    )
     if not best:
         return None
 
@@ -213,9 +241,10 @@ def tailor_cv_for_job(job: Dict[str, Any]) -> Optional[Path]:
     bullets = generate_tailored_bullets(
         job_title=title,
         company=company,
-        job_description=description,
-        cv_text=best_text,
+        job_description=job_context,
+        cv_text=best_text
     )
+    
     if not bullets:
         return None
 

@@ -16,8 +16,10 @@ from main import (
     SCORE_THRESHOLD,
     TAILOR_THRESHOLD,
     fetch_missing_description,
+    normalize_job_data,
     evaluate_job,
 )
+
 from pdf_tailor import tailor_cv_for_job
 
 
@@ -79,31 +81,54 @@ def evaluate_jobs(df: pd.DataFrame) -> List[Dict[str, Any]]:
         description = row.get("description", "") or ""
         job_url = row.get("job_url", "") or ""
 
-        if len(str(description)) < 50 and job_url:
-            description = fetch_missing_description(job_url) or ""
+        job_data = normalize_job_data(row)
 
-        if len(str(description)) < 50:
-            log(f"skip job (no description) title='{title}'")
+        description = job_data.get("description")
+
+        if not isinstance(description, str) or not description.strip():
+
+            recovered_description = (
+                fetch_missing_description(job_url)
+                if job_url else ""
+            )
+
+            if recovered_description:
+                job_data["description"] = recovered_description
+
+        result = evaluate_job(job_data)
+
+        if result["status"] != "SUCCESS":
+            log(
+                f"Evaluation unavailable: "
+                f"{job_data.get('title', 'Unknown')} "
+                f"status={result['status']}"
+            )
             continue
 
-        result = evaluate_job(str(title), str(description))
         score = int(result.get("score", 0) or 0)
         log(
             f"eval score={score:3d} title='{title}' company='{row.get('company', '?')}' "
             f"reason='{str(result.get('reason',''))[:60]}'"
         )
         if score >= SCORE_THRESHOLD:
-            scored.append(
-                {
-                    "title": str(title),
-                    "company": str(row.get("company", "Unknown")),
-                    "job_url": str(job_url),
-                    "score": score,
-                    "reason": str(result.get("reason", "")),
-                    "yoe": str(result.get("yoe", "")),
-                    "description": str(description),
-                }
-            )
+            scored.append({
+                "title": str(job_data.get("title") or "Unknown"),
+                "company": str(job_data.get("company") or "Unknown"),
+                "job_url": str(job_data.get("job_url") or ""),
+
+                "score": result["score"],
+                "reason": result["reason"],
+                "yoe": result["yoe"],
+
+                "description": str(
+                    job_data.get("description") or ""
+                ),
+
+                "understanding": result["understanding"],
+                "matched_skills": result["matched_skills"],
+                "missing_skills": result["missing_skills"],
+                "raw_job_data": job_data
+            })
     scored.sort(key=lambda x: x["score"], reverse=True)
     return scored
 
